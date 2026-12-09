@@ -9,13 +9,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Widget};
 use ratatui_cheese::fieldset::{Fieldset, FieldsetFill};
 use ratatui_cheese::help::{Binding, Help, HelpStyles};
-use ratatui_cheese::input::Input;
+use ratatui_cheese::input::{Input, InputStyles};
 use ratatui_cheese::paginator::{Paginator, PaginatorMode, PaginatorState, PaginatorStyles};
 use ratatui_cheese::theme::Palette;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Confirm, EditorKind, Focus, Hits, Popup, StatusKind, choice_label};
-use crate::db::{CellValue, ColKind, Column};
+use crate::db::{self, CellValue, ColKind, Column};
 use crate::favorites::{self, MAX_FAVORITES};
 use crate::fuzzy;
 
@@ -80,6 +80,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Popup::Confirm(_) => {
             let screen = f.area();
             draw_confirm(f.buffer_mut(), screen, app, &p);
+        }
+        Popup::Query(_) => {
+            let grid = app.hits.grid;
+            draw_query(f, grid, app, &p);
         }
         Popup::None => {}
     }
@@ -383,10 +387,17 @@ fn draw_grid(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette) {
 
     let first = d.page * d.page_size;
     let drafts = d.draft_count();
+    let filter = match &d.query {
+        None => String::new(),
+        Some(q) => match db::filter_tail(&d.info.table, q) {
+            Some(tail) => format!(" · ⧩ {}", truncate(tail.trim(), 60)),
+            None => " · ⧩ custom query".into(),
+        },
+    };
     let title = format!(
-        "{}{}{}",
+        "{}{}{filter}{}",
         d.info.table.full(),
-        if d.info.kind.editable() { "" } else { " (read-only)" },
+        if d.editable { "" } else { " (read-only)" },
         match drafts {
             0 => String::new(),
             n => format!(" · ✚ {n} draft{}", if n == 1 { "" } else { "s" }),
@@ -658,7 +669,7 @@ fn draw_status(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) {
         if let ColKind::Enum(l) = &c.kind {
             spans.push(Span::styled(format!(" · {} values", l.len()), Style::new().fg(p.faint)));
         }
-        if !d.has_pk() && d.info.kind.editable() {
+        if !d.has_pk() && d.editable {
             spans.push(Span::styled(
                 " · no primary key, rows addressed by ctid",
                 Style::new().fg(p.faint),
@@ -781,6 +792,17 @@ fn help(app: &App, p: &Palette) -> Help {
             Binding::new("enter", "jump"),
             Binding::new("esc", "back"),
         ],
+        (Popup::Query(q), _) => {
+            let mut b = vec![Binding::new("enter", "run")];
+            if !q.suggestions.is_empty() {
+                b.push(Binding::new("tab", "complete"));
+                b.push(Binding::new("↑/↓", "pick column"));
+            }
+            b.push(Binding::new("ctrl+r", "reset"));
+            b.push(Binding::new("ctrl+u", "clear"));
+            b.push(Binding::new("esc", if q.suggestions.is_empty() { "cancel" } else { "hide hints" }));
+            b
+        }
         (Popup::Favorites(_), _) => vec![
             Binding::new("1-0", "jump"),
             Binding::new("enter", "open"),
@@ -797,6 +819,7 @@ fn help(app: &App, p: &Palette) -> Help {
             Binding::new("↑/↓", "move"),
             Binding::new("enter", "open"),
             Binding::new("/", "filter"),
+            Binding::new(":", "query"),
             Binding::new("f", "favorite"),
             Binding::new("F", "favorites"),
             Binding::new("1-0", "jump"),
@@ -818,6 +841,7 @@ fn help(app: &App, p: &Palette) -> Help {
             Binding::new("dd", "delete"),
             Binding::new("ctrl+s", "commit"),
             Binding::new("[/]", "page"),
+            Binding::new(":", "where"),
             Binding::new("esc", "tables"),
             Binding::new("?", "more"),
         ],
@@ -841,6 +865,7 @@ fn help(app: &App, p: &Palette) -> Help {
             Binding::new("p", "paste into cell"),
             Binding::new("click ×2", "edit cell"),
             Binding::new("r", "refresh"),
+            Binding::new(":", "filter rows (SQL)"),
         ],
         vec![
             Binding::new("o/O", "clone row below/above"),
@@ -1051,6 +1076,91 @@ fn draw_editor(f: &mut Frame, app: &mut App, p: &Palette) {
             let input = Input::new("").prompt("›").placeholder(placeholder).palette(p);
             f.render_stateful_widget(&input, inner, &mut ed.input);
         }
+    }
+}
+
+/// `:` SQL prompt across the top of the grid, with column hints under the word being typed.
+fn draw_query(f: &mut Frame, grid: Rect, app: &mut App, p: &Palette) {
+    let Popup::Query(q) = &mut app.popup else { return };
+    let rect = Rect {
+        x: grid.x,
+        y: grid.y + 1,
+        width: grid.width,
+        height: 3.min(grid.height.saturating_sub(1)),
+    };
+    app.hits.popup = Some(rect);
+    let title = Line::from(vec![
+        Span::styled(" ⧩ ", Style::new().fg(p.primary)),
+        Span::styled("Query ", Style::new().fg(p.secondary).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{} ", q.table.table.full()), Style::new().fg(p.faint)),
+    ]);
+    let hint = "enter run · empty = whole table · ctrl+r reset · esc";
+    let block = popup_block(p, title, hint);
+    let inner = block.inner(rect);
+    f.render_widget(Clear, rect);
+    f.render_widget(block, rect);
+    let input = Input::new("").prompt("›").placeholder("select * from … where …").palette(p);
+    f.render_stateful_widget(&input, inner, &mut q.input);
+    if q.suggestions.is_empty() || inner.height == 0 {
+        return;
+    }
+
+    // Anchor the hints at the start of the word: find the drawn cursor, step back over the word.
+    let buf = f.buffer_mut();
+    let cursor_bg = InputStyles::from_palette(p).cursor.bg;
+    let cursor_x = (inner.x..inner.right())
+        .find(|&x| buf[(x, inner.y)].style().bg == cursor_bg)
+        .unwrap_or(inner.x);
+    let word: String = q
+        .input
+        .value()
+        .chars()
+        .skip(q.word_start)
+        .take(q.input.cursor_pos().saturating_sub(q.word_start))
+        .collect();
+    let screen = buf.area;
+    let names: Vec<&str> = q.suggestions.iter().map(|&i| q.columns[i].as_str()).collect();
+    let w = (names.iter().map(|n| n.width()).max().unwrap_or(4) as u16 + 6).min(screen.width);
+    let h = names.len() as u16 + 2;
+    let x = cursor_x
+        .saturating_sub(word.width() as u16 + 2)
+        .max(screen.x)
+        .min(screen.right().saturating_sub(w));
+    let y = rect.bottom().min(screen.bottom().saturating_sub(h));
+    let drop = Rect { x, y, width: w, height: h.min(screen.height) };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(p.border))
+        .title_bottom(Line::styled(" tab ", Style::new().fg(p.faint)).right_aligned());
+    let list = block.inner(drop);
+    Clear.render(drop, buf);
+    block.render(drop, buf);
+    let lower = word.to_lowercase();
+    for (row, name) in names.iter().enumerate().take(list.height as usize) {
+        let y = list.y + row as u16;
+        let selected = row == q.sel;
+        let mut base = Style::new().fg(p.foreground);
+        if selected {
+            buf.set_style(Rect { y, height: 1, ..list }, Style::new().bg(p.surface));
+            base = base.fg(p.primary).add_modifier(Modifier::BOLD);
+        }
+        // Underline the typed prefix, or the fuzzy-matched letters.
+        let hits: Vec<usize> = if name.to_lowercase().starts_with(&lower) {
+            (0..word.chars().count()).collect()
+        } else {
+            fuzzy::positions(&word, name)
+        };
+        let mut spans = vec![Span::styled(if selected { "▸ " } else { "  " }, Style::new().fg(p.primary))];
+        spans.extend(name.chars().enumerate().map(|(i, ch)| {
+            let st = if hits.contains(&i) {
+                base.fg(p.highlight).add_modifier(Modifier::UNDERLINED)
+            } else {
+                base
+            };
+            Span::styled(ch.to_string(), st)
+        }));
+        buf.set_line(list.x, y, &Line::from(spans), list.width);
+        app.hits.options.push((Rect { y, height: 1, ..list }, row));
     }
 }
 

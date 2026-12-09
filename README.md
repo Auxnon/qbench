@@ -59,6 +59,13 @@ the Charm-flavoured widgets from [ratatui-cheese](https://github.com/shashanktom
 - **Fuzzy table filter** (<kbd>/</kbd>) with highlighted matches, over every schema.
 - **Jump to a column** (<kbd>t</kbd>): fuzzy-find a column by name. The grid follows the best match as
   you type, <kbd>Enter</kbd> keeps it and <kbd>Esc</kbd> goes back to where you were.
+- **Filter rows with SQL** (<kbd>:</kbd>): a prompt opens with `select * from "schema"."table" where `
+  and the cursor after `where`, but the whole statement can be edited. While it stays
+  `select * from <this table> where … / order by … / limit …`, the rows can still be edited. Any other
+  query (joins, aliases, column lists) runs read-only and must return all of the table's columns
+  (`select u.* from users u join …`). Column names are suggested as you type: <kbd>Tab</kbd> completes,
+  <kbd>↑↓</kbd> picks. Each table keeps its filter while you move between tables. To drop the
+  filter, submit an empty prompt or press <kbd>Ctrl+R</kbd> and then <kbd>Enter</kbd>.
 - Rows are found by **primary key**, or by `ctid` for tables without one. Views and materialized views
   are read-only.
 - Server-side paging (<kbd>[</kbd> / <kbd>]</kbd>) and horizontal scrolling for wide tables.
@@ -92,12 +99,13 @@ cargo run -- postgres://postgres:qbench@localhost:55432/postgres
 
 | Where | Keys |
 | --- | --- |
-| Anywhere | `tab` switch pane · `?` full help · `q` / `ctrl+c` quit · `r` refresh |
+| Anywhere | `tab` switch pane · `:` filter rows with SQL · `?` full help · `q` / `ctrl+c` quit · `r` refresh |
 | Tables | `↑↓`/`jk` move · `enter` open · `/` fuzzy filter · `esc` clear filter |
 | Grid motion | `←↑↓→`/`hjkl` · `w`/`e` next column · `b` previous column · `gg`/`G` first/last row · `0`/`^`/`_` first column · `$` last column · `H`/`M`/`L` top/middle/bottom of screen · `ctrl+d/u` half page · `ctrl+f/b`, `pgup`/`pgdn` full page · `[`/`]` previous/next page |
 | Grid editing | `enter`/`a` edit · `i` edit, cursor at start · `s`/`cc` replace value · `Y`/`yy` yank · `p` paste · `o`/`O` clone row · `dd` delete row (confirms) or discard draft · `ctrl+s` commit drafts · `ctrl+e` discard all drafts |
 | Visual | `v`/`V` start · any motion extends · `d`/`x` delete selected rows (confirms) · `y` yank rows as TSV · `esc`/`v` exit |
 | Panes | `esc`/`ctrl+h` table list · `ctrl+l` grid · `/` filter tables · `t` jump to a column by fuzzy name |
+| Query (`:`) | `enter` run · `tab` complete column · `↑↓`/`ctrl+n/p` pick suggestion · `esc` hide suggestions, then close · `ctrl+r` reset to `select * from <table> where` · `ctrl+u` clear (empty = whole table) |
 | Dropdown | type to fuzzy find · `↑↓`, `tab`, `ctrl+j/k` select · `enter` or click apply · `esc` cancel |
 | Text edit | `enter` save · `ctrl+n` NULL · `ctrl+d` DEFAULT · `ctrl+u` clear · `esc` cancel |
 | Mouse | click table to open · click cell to select, click again to edit · shift+click extend selection · wheel scrolls rows · side-scroll / shift+wheel scrolls columns |

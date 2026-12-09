@@ -160,9 +160,23 @@ pub struct TableData {
     pub total: i64,
     pub page: usize,
     pub page_size: usize,
+    /// Query the rows came from (`:` prompt); None shows the whole table.
+    pub query: Option<String>,
+    /// Rows can be edited, inserted and deleted: a table, shown whole or through
+    /// a `select * from <it> where …` filter. Other queries are read-only.
+    pub editable: bool,
 }
 
 impl TableData {
+    /// Why edits are refused, when they are.
+    pub fn read_only_reason(&self) -> String {
+        if self.info.kind.editable() {
+            "custom query results are read-only (keep `select * from <table> where …` to edit)".into()
+        } else {
+            format!("{}s are read-only", self.info.kind.label())
+        }
+    }
+
     pub fn has_pk(&self) -> bool {
         self.columns.iter().any(|c| c.is_pk)
     }
@@ -252,10 +266,11 @@ impl Db {
         });
     }
 
-    pub fn load_table(&self, seq: u64, info: TableInfo, page: usize, page_size: usize) {
+    pub fn load_table(&self, seq: u64, info: TableInfo, page: usize, page_size: usize, query: Option<String>) {
         let pool = self.pool.clone();
-        self.spawn("loading table", async move {
-            let data = fetch_table(&pool, info, page, page_size).await?;
+        let context = if query.is_some() { "query failed" } else { "loading table" };
+        self.spawn(context, async move {
+            let data = fetch_table(&pool, info, page, page_size, query).await?;
             Ok(Response::Data { seq, data })
         });
     }
@@ -381,12 +396,13 @@ async fn fetch_columns(pool: &PgPool, t: &TableRef) -> Result<Vec<Column>> {
         .collect()
 }
 
-/// Select list that renders every column as text, prefixed by ctid for editable relations.
-/// Outputs are aliased so `order by` still sees the real, typed columns.
-fn select_list(columns: &[Column], with_ctid: bool) -> String {
+/// Select list that renders every column as text, prefixed by the row's ctid
+/// (an expression for it) for editable relations. Outputs are aliased so
+/// `order by` still sees the real, typed columns.
+fn select_list(columns: &[Column], ctid: Option<&str>) -> String {
     let mut sel: Vec<String> = Vec::with_capacity(columns.len() + 1);
-    if with_ctid {
-        sel.push("ctid::text as qb_ctid".into());
+    if let Some(ctid) = ctid {
+        sel.push(format!("{ctid}::text as qb_ctid"));
     }
     sel.extend(
         columns
@@ -410,32 +426,145 @@ fn decode_row(r: &sqlx::postgres::PgRow, with_ctid: bool, ncols: usize) -> Resul
     })
 }
 
-async fn fetch_table(pool: &PgPool, info: TableInfo, page: usize, page_size: usize) -> Result<TableData> {
+/// Start of the `:` prompt for a table; what follows it is the filter.
+pub fn query_prefix(t: &TableRef) -> String {
+    format!("select * from {}", t.qualified())
+}
+
+fn is_simple_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Postgres reserved keywords, which can't be written as bare column names.
+const RESERVED: &[&str] = &[
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "both", "case", "cast",
+    "check", "collate", "column", "constraint", "create", "current_catalog", "current_date", "current_role",
+    "current_time", "current_timestamp", "current_user", "default", "deferrable", "desc", "distinct", "do",
+    "else", "end", "except", "false", "fetch", "for", "foreign", "from", "grant", "group", "having", "in",
+    "initially", "intersect", "into", "lateral", "leading", "limit", "localtime", "localtimestamp", "not",
+    "null", "offset", "on", "only", "or", "order", "placing", "primary", "references", "returning", "select",
+    "session_user", "some", "symmetric", "system_user", "table", "then", "to", "trailing", "true", "union",
+    "unique", "user", "using", "variadic", "when", "where", "window", "with",
+];
+
+/// Column name as it must be written in SQL: bare when that is unambiguous, quoted otherwise.
+pub fn sql_ident(s: &str) -> String {
+    if is_simple_ident(s) && !RESERVED.contains(&s) {
+        s.to_string()
+    } else {
+        quote_ident(s)
+    }
+}
+
+/// Strips a case-insensitive keyword followed by whitespace.
+fn strip_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let head = s.get(..kw.len())?;
+    let rest = &s[kw.len()..];
+    (head.eq_ignore_ascii_case(kw) && rest.starts_with(char::is_whitespace)).then(|| rest.trim_start())
+}
+
+/// For `select * from <this table> [where …|order by …|limit …]`, the part after the
+/// table name. Such queries keep the rows addressable, so they stay editable.
+pub fn filter_tail<'a>(t: &TableRef, sql: &'a str) -> Option<&'a str> {
+    let rest = strip_keyword(sql.trim_start(), "select")?;
+    let rest = rest.strip_prefix('*')?.trim_start();
+    let rest = strip_keyword(rest, "from")?;
+    let mut names = vec![t.qualified()];
+    if is_simple_ident(&t.schema) && is_simple_ident(&t.name) {
+        names.push(format!("{}.{}", t.schema, t.name));
+        if t.schema == "public" {
+            names.push(t.name.clone());
+        }
+    }
+    let tail = names.iter().find_map(|n| rest.strip_prefix(n.as_str()))?;
+    if tail.trim().is_empty() {
+        return Some("");
+    }
+    if !tail.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let word: String = tail.trim_start().chars().take_while(char::is_ascii_alphabetic).collect();
+    ["where", "order", "limit", "offset", "fetch"]
+        .iter()
+        .any(|k| word.eq_ignore_ascii_case(k))
+        .then_some(tail)
+}
+
+/// Whether the query sorts its own rows; then it is not re-sorted by key.
+fn has_order_by(sql: &str) -> bool {
+    let words: Vec<String> = sql.split_whitespace().map(str::to_ascii_lowercase).collect();
+    words.windows(2).any(|w| w[0].ends_with("order") && w[1] == "by")
+}
+
+/// The grid reads every column of the table from a query's rows, so a query that
+/// leaves one out fails on a column the user never wrote; say why.
+fn missing_column_hint(e: sqlx::Error, t: &TableRef, columns: &[Column], is_query: bool) -> anyhow::Error {
+    if let sqlx::Error::Database(db) = &e
+        && is_query
+        && db.code().as_deref() == Some("42703")
+        && let Some(name) = db.message().split('"').nth(1)
+        && columns.iter().any(|c| c.name == name)
+    {
+        return anyhow::anyhow!(
+            "{} (the query must return every column of {}, e.g. select t.* …)",
+            db.message(),
+            t.short()
+        );
+    }
+    e.into()
+}
+
+async fn fetch_table(
+    pool: &PgPool,
+    info: TableInfo,
+    page: usize,
+    page_size: usize,
+    query: Option<String>,
+) -> Result<TableData> {
     let columns = fetch_columns(pool, &info.table).await?;
-    let editable = info.kind.editable();
+    let mut editable = info.kind.editable();
+    // The rows' source and the expression for their ctid in it.
+    let (source, ctid, own_order) = match &query {
+        None => (info.table.qualified(), "ctid", false),
+        Some(q) => {
+            let tail = filter_tail(&info.table, q);
+            editable &= tail.is_some();
+            let inner = match tail {
+                Some(tail) if editable => {
+                    format!("select ctid as qb_ctid, * from {}{tail}", info.table.qualified())
+                }
+                _ => q.clone(),
+            };
+            (format!("({inner}) as qb_src"), "qb_src.qb_ctid", has_order_by(q))
+        }
+    };
     let pks: Vec<String> = columns
         .iter()
         .filter(|c| c.is_pk)
         .map(|c| quote_ident(&c.name))
         .collect();
-    let order = if !pks.is_empty() {
+    let order = if own_order {
+        String::new()
+    } else if !pks.is_empty() {
         format!("order by {}", pks.join(", "))
     } else if editable {
-        "order by ctid".into()
+        format!("order by {ctid}")
     } else {
         String::new()
     };
     let sql = format!(
-        "select {} from {} {order} limit {page_size} offset {}",
-        select_list(&columns, editable),
-        info.table.qualified(),
+        "select {} from {source} {order} limit {page_size} offset {}",
+        select_list(&columns, editable.then_some(ctid)),
         page * page_size,
     );
-    let count_sql = format!("select count(*) from {}", info.table.qualified());
+    let count_sql = format!("select count(*) from {source}");
     let (rows, total) = tokio::try_join!(
         sqlx::query(&sql).fetch_all(pool),
         sqlx::query_scalar::<_, i64>(&count_sql).fetch_one(pool),
-    )?;
+    )
+    .map_err(|e| missing_column_hint(e, &info.table, &columns, query.is_some()))?;
     let rows = rows
         .iter()
         .map(|r| decode_row(r, editable, columns.len()))
@@ -447,6 +576,8 @@ async fn fetch_table(pool: &PgPool, info: TableInfo, page: usize, page_size: usi
         total,
         page,
         page_size,
+        query,
+        editable,
     })
 }
 
@@ -495,7 +626,7 @@ async fn update_cell(pool: &PgPool, u: CellUpdate) -> Result<Response> {
         "update {} set {} = {set_expr} where {cond} returning {}",
         u.info.table.qualified(),
         quote_ident(&col.name),
-        select_list(&u.columns, true),
+        select_list(&u.columns, Some("ctid")),
     );
     let mut q = sqlx::query(&sql);
     for b in binds {
@@ -667,4 +798,49 @@ async fn delete_rows(pool: &PgPool, info: TableInfo, columns: Vec<Column>, rows:
         table: info.table,
         ctids,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(schema: &str, name: &str) -> TableRef {
+        TableRef {
+            schema: schema.into(),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn filter_tail_accepts_this_table_only() {
+        let users = t("public", "users");
+        let q = r#"select * from "public"."users" where id > 3"#;
+        assert_eq!(filter_tail(&users, q), Some(" where id > 3"));
+        assert_eq!(filter_tail(&users, "SELECT *\nFROM users WHERE x"), Some(" WHERE x"));
+        assert_eq!(filter_tail(&users, "select * from public.users order by 1"), Some(" order by 1"));
+        assert_eq!(filter_tail(&users, "select * from users"), Some(""));
+        // Other tables, aliases, joins and column lists are custom queries.
+        assert_eq!(filter_tail(&users, "select * from users_old where x"), None);
+        assert_eq!(filter_tail(&users, "select * from users u where u.x"), None);
+        assert_eq!(filter_tail(&users, "select * from users join a on true"), None);
+        assert_eq!(filter_tail(&users, "select id from users where x"), None);
+        assert_eq!(filter_tail(&users, r#"select * from "public"."Users" where x"#), None);
+        // Unquoted names only for simple identifiers; bare names only in public.
+        assert_eq!(filter_tail(&t("app", "users"), "select * from users where x"), None);
+        assert_eq!(filter_tail(&t("public", "Users"), "select * from Users where x"), None);
+    }
+
+    #[test]
+    fn detects_order_by() {
+        assert!(has_order_by("select * from t ORDER\n BY a"));
+        assert!(!has_order_by("select * from t where border = 1"));
+    }
+
+    #[test]
+    fn idents() {
+        assert_eq!(sql_ident("id"), "id");
+        assert_eq!(sql_ident("createdAt"), "\"createdAt\"");
+        assert_eq!(sql_ident("my col"), "\"my col\"");
+        assert_eq!(sql_ident("user"), "\"user\"");
+    }
 }

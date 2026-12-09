@@ -1,5 +1,6 @@
 //! Application state and input handling.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -129,8 +130,85 @@ pub struct ColumnPicker {
     pub orig_col: usize,
 }
 
+/// SQL prompt (`:`) that picks which rows of a table the grid shows.
+pub struct QueryPrompt {
+    pub table: TableInfo,
+    pub input: InputState,
+    /// Column names to complete the word at the cursor with (indices into `columns`).
+    pub columns: Vec<String>,
+    pub suggestions: Vec<usize>,
+    pub sel: usize,
+    /// Char index where the word being completed starts.
+    pub word_start: usize,
+    /// Esc hides suggestions until the next edit.
+    pub hide_suggestions: bool,
+}
+
+impl QueryPrompt {
+    /// Recomputes column suggestions for the identifier just before the cursor.
+    fn refresh_suggestions(&mut self) {
+        self.sel = 0;
+        self.suggestions.clear();
+        let chars: Vec<char> = self.input.value().chars().collect();
+        let cursor = self.input.cursor_pos().min(chars.len());
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut start = cursor;
+        while start > 0 && is_word(chars[start - 1]) {
+            start -= 1;
+        }
+        self.word_start = start;
+        let word: String = chars[start..cursor].iter().collect();
+        // Nothing typed, a number, the middle of a word, or inside a string literal.
+        let in_string = chars[..start].iter().filter(|&&c| c == '\'').count() % 2 == 1;
+        let mid_word = chars.get(cursor).is_some_and(|&c| is_word(c));
+        if self.hide_suggestions
+            || word.is_empty()
+            || word.starts_with(|c: char| c.is_ascii_digit())
+            || in_string
+            || mid_word
+        {
+            return;
+        }
+        let lower = word.to_lowercase();
+        let mut hits: Vec<usize> = (0..self.columns.len())
+            .filter(|&i| self.columns[i].to_lowercase().starts_with(&lower))
+            .collect();
+        for i in fuzzy::filter(&word, self.columns.iter().map(String::as_str)) {
+            if !hits.contains(&i) {
+                hits.push(i);
+            }
+        }
+        // A word that already names a column exactly, with nothing longer to offer, needs no hint.
+        if hits.len() == 1 && self.columns[hits[0]] == word {
+            return;
+        }
+        hits.truncate(8);
+        self.suggestions = hits;
+    }
+
+    /// Replaces the word at the cursor with the selected column name.
+    fn accept_suggestion(&mut self) -> bool {
+        let Some(&ci) = self.suggestions.get(self.sel) else {
+            return false;
+        };
+        let chars: Vec<char> = self.input.value().chars().collect();
+        let cursor = self.input.cursor_pos().min(chars.len());
+        let name = db::sql_ident(&self.columns[ci]);
+        let before: String = chars[..self.word_start].iter().collect();
+        let after: String = chars[cursor..].iter().collect();
+        self.input.set_value(format!("{before}{name}{after}"));
+        self.input.home();
+        for _ in 0..self.word_start + name.chars().count() {
+            self.input.move_right();
+        }
+        self.suggestions.clear();
+        true
+    }
+}
+
 pub enum Popup {
     None,
+    Query(QueryPrompt),
     Editor(Editor),
     Favorites(FavPicker),
     Confirm(Confirm),
@@ -154,6 +232,10 @@ pub struct App {
     pub favorites: Favorites,
 
     pub data: Option<TableData>,
+    /// Active `:` query per table, kept while switching between tables.
+    queries: HashMap<TableRef, String>,
+    /// Last text submitted in the `:` prompt per table, even if it failed, to prefill it again.
+    query_drafts: HashMap<TableRef, String>,
     /// Table whose data is being fetched while `data` is empty.
     pub loading: Option<TableRef>,
     pub cur_row: usize,
@@ -200,6 +282,8 @@ impl App {
             table_scroll: 0,
             favorites: Favorites::load(fav_key),
             data: None,
+            queries: HashMap::new(),
+            query_drafts: HashMap::new(),
             loading: None,
             cur_row: 0,
             cur_col: 0,
@@ -270,7 +354,11 @@ impl App {
                 let same_table = self
                     .data
                     .as_ref()
-                    .is_some_and(|d| d.info.table == data.info.table && d.page == data.page);
+                    .is_some_and(|d| d.info.table == data.info.table && d.page == data.page && d.query == data.query);
+                match &data.query {
+                    Some(q) => self.queries.insert(data.info.table.clone(), q.clone()),
+                    None => self.queries.remove(&data.info.table),
+                };
                 if !same_table {
                     self.cur_row = 0;
                     self.row_scroll = 0;
@@ -389,8 +477,15 @@ impl App {
         self.data.as_ref().map_or(0, TableData::draft_count)
     }
 
-    /// Starts loading a table page. Refuses while drafts are staged, since a reload would drop them.
+    /// Starts loading a table page, through the table's active `:` query if it has one.
     fn open_table(&mut self, info: TableInfo, page: usize) -> bool {
+        let query = self.queries.get(&info.table).cloned();
+        self.load_table(info, page, query)
+    }
+
+    /// Starts loading a page of a table or of a query over it. Refuses while drafts
+    /// are staged, since a reload would drop them.
+    fn load_table(&mut self, info: TableInfo, page: usize, query: Option<String>) -> bool {
         let drafts = self.draft_count();
         if drafts > 0 {
             self.set_status(
@@ -406,7 +501,7 @@ impl App {
         self.loading = Some(info.table.clone());
         self.seq += 1;
         self.pending += 1;
-        self.db.load_table(self.seq, info, page, self.page_size);
+        self.db.load_table(self.seq, info, page, self.page_size, query);
         true
     }
 
@@ -497,6 +592,7 @@ impl App {
             Popup::Favorites(_) => return self.on_favorites_key(key),
             Popup::Columns(_) => return self.on_columns_key(key),
             Popup::Confirm(_) => return self.on_confirm_key(key),
+            Popup::Query(_) => return self.on_query_key(key),
             Popup::None => {}
         }
         if ctrl && key.code == KeyCode::Char('s') {
@@ -526,6 +622,7 @@ impl App {
             KeyCode::Char('f') => self.toggle_favorite(),
             KeyCode::Char('F') => self.popup = Popup::Favorites(FavPicker { sel: 0 }),
             KeyCode::Char('r') => self.reload(),
+            KeyCode::Char(':') => self.open_query_prompt(),
             // In the grid, 0 is vim's first-column motion; favorite #10 stays on alt+0.
             KeyCode::Char('0') if self.focus == Focus::Grid => self.on_grid_key(key, None),
             KeyCode::Char(c) if c.is_ascii_digit() => {
@@ -753,9 +850,9 @@ impl App {
     /// keys are left to the database and shown as ✱ until given a value.
     fn clone_row(&mut self, above: bool) {
         let Some(d) = &mut self.data else { return };
-        if !d.info.kind.editable() {
-            let kind = d.info.kind.label();
-            return self.set_status(StatusKind::Error, format!("can't insert into {kind}s"));
+        if !d.editable {
+            let why = d.read_only_reason();
+            return self.set_status(StatusKind::Error, format!("can't insert: {why}"));
         }
         let Some(src) = d.rows.get(self.cur_row) else {
             return self.set_status(StatusKind::Info, "no row to clone");
@@ -874,9 +971,9 @@ impl App {
             self.clamp_cursor();
             return self.set_status(StatusKind::Info, format!("discarded {drafts} draft(s) · {left} left"));
         }
-        if !d.info.kind.editable() {
-            let kind = d.info.kind.label();
-            return self.set_status(StatusKind::Error, format!("can't delete from {kind}s"));
+        if !d.editable {
+            let why = d.read_only_reason();
+            return self.set_status(StatusKind::Error, format!("can't delete: {why}"));
         }
         let keys = live.iter().map(|r| db::key_label(&d.columns, r)).collect();
         self.popup = Popup::Confirm(Confirm::Delete {
@@ -1000,14 +1097,106 @@ impl App {
     }
 
     // ---------------------------------------------------------------------
+    // Query prompt
+    // ---------------------------------------------------------------------
+
+    /// Opens the `:` prompt for the grid's table (or the one selected in the list),
+    /// prefilled with its last query or `select * from <table> where `, cursor at the end.
+    fn open_query_prompt(&mut self) {
+        let info = match self.focus {
+            Focus::Grid => self.data.as_ref().map(|d| d.info.clone()),
+            Focus::Tables => self.selected_table().cloned(),
+        };
+        let Some(info) = info else {
+            return self.set_status(StatusKind::Info, "pick a table first");
+        };
+        let text = self
+            .query_drafts
+            .get(&info.table)
+            .or_else(|| self.queries.get(&info.table))
+            .cloned()
+            .unwrap_or_else(|| format!("{} where ", db::query_prefix(&info.table)));
+        let columns = self
+            .data
+            .as_ref()
+            .filter(|d| d.info.table == info.table)
+            .map(|d| d.columns.iter().map(|c| c.name.clone()).collect())
+            .unwrap_or_default();
+        let mut input = InputState::new();
+        input.set_focused(true);
+        input.set_value(text);
+        input.end();
+        self.popup = Popup::Query(QueryPrompt {
+            table: info,
+            input,
+            columns,
+            suggestions: Vec::new(),
+            sel: 0,
+            word_start: 0,
+            hide_suggestions: false,
+        });
+    }
+
+    fn on_query_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Popup::Query(q) = &mut self.popup else { return };
+        let n = q.suggestions.len();
+        match key.code {
+            KeyCode::Esc if n > 0 => {
+                q.hide_suggestions = true;
+                q.suggestions.clear();
+            }
+            KeyCode::Esc => self.popup = Popup::None,
+            KeyCode::Enter => self.run_query(),
+            KeyCode::Tab => {
+                q.accept_suggestion();
+            }
+            KeyCode::Up if n > 0 => q.sel = if q.sel == 0 { n - 1 } else { q.sel - 1 },
+            KeyCode::Down if n > 0 => q.sel = (q.sel + 1) % n,
+            KeyCode::Char('p') if ctrl && n > 0 => q.sel = q.sel.saturating_sub(1),
+            KeyCode::Char('n') if ctrl && n > 0 => q.sel = (q.sel + 1).min(n - 1),
+            KeyCode::Char('r') if ctrl => {
+                q.input.set_value(format!("{} where ", db::query_prefix(&q.table.table)));
+                q.input.end();
+                q.hide_suggestions = false;
+                q.refresh_suggestions();
+            }
+            _ => {
+                if edit_input(&mut q.input, key) {
+                    q.hide_suggestions = false;
+                }
+                q.refresh_suggestions();
+            }
+        }
+    }
+
+    /// Runs the prompt's query. Without a condition it goes back to the whole table.
+    fn run_query(&mut self) {
+        let Popup::Query(q) = &self.popup else { return };
+        let info = q.table.clone();
+        let text = q.input.value().trim().trim_end_matches(';').trim_end().to_string();
+        let prefix = db::query_prefix(&info.table);
+        let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let trivial = text.is_empty() || [prefix.clone(), format!("{prefix} where")].iter().any(|p| squash(p) == squash(&text));
+        let query = (!trivial).then_some(text);
+        if self.load_table(info.clone(), 0, query.clone()) {
+            match query {
+                Some(q) => self.query_drafts.insert(info.table, q),
+                None => self.query_drafts.remove(&info.table),
+            };
+            self.popup = Popup::None;
+            self.focus = Focus::Grid;
+        }
+    }
+
+    // ---------------------------------------------------------------------
     // Cell editor
     // ---------------------------------------------------------------------
 
     fn open_editor(&mut self, start: EditStart) {
         let Some(d) = &self.data else { return };
-        if !d.info.kind.editable() {
-            let kind = d.info.kind.label();
-            return self.set_status(StatusKind::Error, format!("{kind}s are read-only"));
+        if !d.editable {
+            return self.set_status(StatusKind::Error, d.read_only_reason());
         }
         let (Some(row), Some(col)) = (d.rows.get(self.cur_row), d.columns.get(self.cur_col)) else {
             return;
@@ -1100,8 +1289,8 @@ impl App {
     /// Ok(false) when the write would change nothing.
     fn check_write(&self, row: usize, col: usize, value: &CellValue) -> Result<bool, String> {
         let Some(d) = &self.data else { return Ok(false) };
-        if !d.info.kind.editable() {
-            return Err(format!("{}s are read-only", d.info.kind.label()));
+        if !d.editable {
+            return Err(d.read_only_reason());
         }
         let (Some(r), Some(column)) = (d.rows.get(row), d.columns.get(col)) else {
             return Ok(false);
@@ -1221,6 +1410,10 @@ impl App {
                     self.follow_column_pick();
                     self.popup = Popup::None;
                 }
+                (Popup::Query(q), Some(i)) => {
+                    q.sel = i;
+                    q.accept_suggestion();
+                }
                 _ if !inside => self.popup = Popup::None,
                 _ => {}
             }
@@ -1289,7 +1482,8 @@ impl App {
                 cp.sel = step(cp.sel, cp.filtered.len());
                 self.follow_column_pick();
             }
-            Popup::Editor(_) | Popup::Confirm(_) => {}
+            Popup::Query(q) if !q.suggestions.is_empty() => q.sel = step(q.sel, q.suggestions.len()),
+            Popup::Editor(_) | Popup::Confirm(_) | Popup::Query(_) => {}
             Popup::None if self.hits.sidebar.contains(pos) => {
                 self.table_sel = step(self.table_sel, self.visible_tables.len())
             }
